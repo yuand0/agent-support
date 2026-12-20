@@ -1,9 +1,13 @@
 import sqlite3
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
 
 from app.codes import Codes
 from app.db.conn import get_conn
 
 AMOUNT_LIMIT = 500.0
+TTL_MINUTES = 10
 
 
 def _ok(data: dict) -> dict:
@@ -101,5 +105,126 @@ def check_refund_eligibility(order_id: str, user_id: str) -> dict:
             "max_amount": row["amount"] if eligible else 0.0,
             "needs_human": needs_human,
         })
+    finally:
+        con.close()
+
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _eligibility(row):
+    """返回 (eligible, code, reason, needs_human)"""
+    if row["status"] == "closed":
+        return False, Codes.ORDER_STATUS_CONFLICT, "订单已关闭，无法退款", False
+    if row["status"] == "delivered" and row["opened"]:
+        return False, Codes.POLICY_NO_RETURN_OPENED, "商品已拆封，不支持无理由退货", False
+    if row["amount"] > AMOUNT_LIMIT:
+        return False, Codes.AMOUNT_EXCEEDS_LIMIT, "退款金额超过 500 元，需转人工处理", True
+    return True, Codes.ELIGIBLE, "符合退款条件", False
+
+
+def _make_pending(con, action: str, payload: dict, user_id: str,
+                  session_id: str = "default") -> tuple[str, str]:
+    token = uuid.uuid4().hex
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=TTL_MINUTES)).isoformat()
+    con.execute(
+        "INSERT INTO pending_confirm(token, session_id, user_id, action, "
+        "payload_json, expires_at, used) VALUES(?,?,?,?,?,?,0)",
+        (token, session_id, user_id, action,
+         json.dumps(payload, ensure_ascii=False), expires_at),
+    )
+    con.commit()
+    return token, expires_at
+
+
+def create_refund(order_id: str, amount: float, reason: str, user_id: str,
+                  session_id: str = "default") -> dict:
+    if not _valid_args(order_id, user_id):
+        return _err(Codes.INVALID_ARG, 400, "参数不合法")
+    if not isinstance(amount, (int, float)) or amount <= 0:
+        return _err(Codes.INVALID_ARG, 400, "退款金额不合法")
+    if not reason or not reason.strip() or len(reason) > 200:
+        return _err(Codes.INVALID_ARG, 400, "退款原因不合法")
+
+    con = get_conn()
+    try:
+        row, err = _load_owned_order(con, order_id, user_id)
+        if err:
+            return err
+        eligible, code, msg, _ = _eligibility(row)
+        if not eligible:
+            return _err(code, 409, msg)
+        if amount > row["amount"]:
+            return _err(Codes.INVALID_ARG, 400, "退款金额不能超过订单金额")
+
+        token, expires_at = _make_pending(
+            con, "refund",
+            {"order_id": order_id, "user_id": user_id,
+             "amount": round(float(amount), 2), "reason": reason.strip()},
+            user_id, session_id,
+        )
+        return {
+            "code": Codes.PENDING_CONFIRM.value,
+            "http": 202,
+            "data": {
+                "confirm_token": token,
+                "summary": f"订单 {order_id} 退款 ¥{amount:g}，3 天原路返回",
+                "expires_at": expires_at,
+            },
+        }
+    finally:
+        con.close()
+
+
+def create_return(order_id: str, user_id: str, session_id: str = "default") -> dict:
+    if not _valid_args(order_id, user_id):
+        return _err(Codes.INVALID_ARG, 400, "参数不合法")
+    con = get_conn()
+    try:
+        row, err = _load_owned_order(con, order_id, user_id)
+        if err:
+            return err
+        eligible, code, msg, _ = _eligibility(row)
+        if not eligible:
+            return _err(code, 409, msg)
+
+        token, expires_at = _make_pending(
+            con, "return", {"order_id": order_id, "user_id": user_id},
+            user_id, session_id,
+        )
+        return {
+            "code": Codes.PENDING_CONFIRM.value,
+            "http": 202,
+            "data": {
+                "confirm_token": token,
+                "summary": f"订单 {order_id} 申请退货，确认后提交",
+                "expires_at": expires_at,
+            },
+        }
+    finally:
+        con.close()
+
+
+def transfer_to_human(order_id: str, user_id: str, reason: str) -> dict:
+    if not _valid_args(order_id, user_id):
+        return _err(Codes.INVALID_ARG, 400, "参数不合法")
+    if not reason or not reason.strip() or len(reason) > 200:
+        return _err(Codes.INVALID_ARG, 400, "转人工原因不合法")
+    con = get_conn()
+    try:
+        row, err = _load_owned_order(con, order_id, user_id)
+        if err:
+            return err
+        ticket_id = "T" + uuid.uuid4().hex[:8]
+        con.execute(
+            "INSERT INTO audit_log(trace_id, user_id, action, order_id, amount, code, created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("", user_id, "transfer_to_human", order_id, 0.0,
+             Codes.NEED_HUMAN.value, _now()),
+        )
+        con.commit()
+        return _ok({"ticket_id": ticket_id})
     finally:
         con.close()
