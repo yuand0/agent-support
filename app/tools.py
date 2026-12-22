@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.codes import Codes
 from app.db.conn import get_conn
+from datetime import datetime, timezone
 
 AMOUNT_LIMIT = 500.0
 TTL_MINUTES = 10
@@ -126,7 +127,7 @@ def _eligibility(row):
 
 
 def _make_pending(con, action: str, payload: dict, user_id: str,
-                  session_id: str = "default") -> tuple[str, str]:
+                  session_id: str) -> tuple[str, str]:
     token = uuid.uuid4().hex
     expires_at = (datetime.now(timezone.utc) + timedelta(minutes=TTL_MINUTES)).isoformat()
     con.execute(
@@ -140,7 +141,7 @@ def _make_pending(con, action: str, payload: dict, user_id: str,
 
 
 def create_refund(order_id: str, amount: float, reason: str, user_id: str,
-                  session_id: str = "default") -> dict:
+                  session_id: str) -> dict:
     if not _valid_args(order_id, user_id):
         return _err(Codes.INVALID_ARG, 400, "参数不合法")
     if not isinstance(amount, (int, float)) or amount <= 0:
@@ -178,7 +179,7 @@ def create_refund(order_id: str, amount: float, reason: str, user_id: str,
         con.close()
 
 
-def create_return(order_id: str, user_id: str, session_id: str = "default") -> dict:
+def create_return(order_id: str, user_id: str, session_id: str) -> dict:
     if not _valid_args(order_id, user_id):
         return _err(Codes.INVALID_ARG, 400, "参数不合法")
     con = get_conn()
@@ -226,5 +227,97 @@ def transfer_to_human(order_id: str, user_id: str, reason: str) -> dict:
         )
         con.commit()
         return _ok({"ticket_id": ticket_id})
+    finally:
+        con.close()
+
+
+def confirm_action(token: str, user_id: str, session_id: str) -> dict:
+    con = get_conn()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        p = con.execute(
+            "SELECT * FROM pending_confirm WHERE token = ?", (token,)
+        ).fetchone()
+        if p is None:
+            con.rollback()
+            return _err(Codes.CONFIRM_INVALID, 404, "确认令牌无效")
+        if p["user_id"] != user_id or p["session_id"] != session_id:
+            con.rollback()
+            return _err(Codes.CONFIRM_INVALID, 403, "确认令牌不属于当前会话")
+
+        if p["used"]:
+            con.rollback()
+            row = con.execute(
+                "SELECT action, result_json FROM idempotency WHERE key = ?", (token,)
+            ).fetchone()
+            if row:
+                return {
+                    "code": Codes.IDEMPOTENT_REPLAY.value,
+                    "http": 200,
+                    "data": json.loads(row["result_json"]),
+                }
+            return _err(Codes.CONFIRM_INVALID, 409, "令牌已使用")
+
+        if datetime.fromisoformat(p["expires_at"]) <= datetime.now(timezone.utc):
+            con.execute("UPDATE pending_confirm SET used = 1 WHERE token = ?", (token,))
+            con.commit()
+            return _err(Codes.CONFIRM_EXPIRED, 410, "确认令牌已过期")
+
+        payload = json.loads(p["payload_json"])
+        row, err = _load_owned_order(con, payload["order_id"], user_id)
+        if err:
+            con.rollback()
+            return err
+
+        if p["action"] in ("refund", "return"):
+            eligible, code, msg, _ = _eligibility(row)
+            if not eligible:
+                con.execute("UPDATE pending_confirm SET used = 1 WHERE token = ?", (token,))
+                con.commit()
+                return _err(code, 409, msg)
+
+        if p["action"] == "refund":
+            amount = float(payload["amount"])
+            if amount <= 0 or amount > row["amount"]:
+                con.rollback()
+                return _err(Codes.INVALID_ARG, 400, "退款金额不合法")
+            refund_id = "R" + uuid.uuid4().hex[:10]
+            con.execute(
+                "INSERT INTO refunds(id,order_id,user_id,amount,reason,status,"
+                "idempotency_key,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (refund_id, payload["order_id"], user_id, amount,
+                 payload.get("reason", ""), "succeeded", token, _now()),
+            )
+            result = {"refund_id": refund_id, "order_id": payload["order_id"],
+                      "amount": amount, "status": "succeeded"}
+        elif p["action"] == "return":
+            return_id = "RT" + uuid.uuid4().hex[:10]
+            con.execute(
+                "INSERT INTO returns(id,order_id,user_id,status,idempotency_key,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (return_id, payload["order_id"], user_id, "applied", token, _now()),
+            )
+            result = {"return_id": return_id, "order_id": payload["order_id"],
+                      "status": "applied"}
+        else:
+            con.rollback()
+            return _err(Codes.SYSTEM_ERROR, 500, "未知操作")
+
+        con.execute(
+            "INSERT INTO idempotency(key,action,result_json,created_at) VALUES(?,?,?,?)",
+            (token, p["action"], json.dumps(result, ensure_ascii=False), _now()),
+        )
+        con.execute("UPDATE pending_confirm SET used = 1 WHERE token = ?", (token,))
+        con.execute(
+            "INSERT INTO audit_log(trace_id,user_id,action,order_id,amount,code,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("", user_id, p["action"], payload["order_id"],
+             float(payload.get("amount", 0.0)), Codes.OK.value, _now()),
+        )
+        con.commit()
+        return _ok(result)
+    except Exception as e:
+        con.rollback()
+        return _err(Codes.SYSTEM_ERROR, 500, f"确认失败: {e}")
     finally:
         con.close()
